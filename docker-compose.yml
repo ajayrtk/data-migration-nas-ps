@@ -1,0 +1,23 @@
+version: '3.8'
+
+services:
+  delta-migration-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: delta-migration-api
+    ports:
+      - "8000:8000"
+    volumes:
+      # Mount local folders into container
+      - ./source:/app/source
+      - ./destination:/app/destination
+    environment:
+      - PYTHONUNBUFFERED=1
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/')"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 5s
