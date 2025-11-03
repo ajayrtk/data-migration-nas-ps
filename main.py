@@ -14,7 +14,7 @@ from typing import Dict, Any, Optional
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 
-# Logging setup
+# Logging
 logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s - %(levelname)s - %(message)s',
@@ -25,7 +25,6 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-# FastAPI app
 app = FastAPI(
     title="Delta Migration API",
     description="Rsync-based delta copy API",
@@ -56,7 +55,7 @@ def check_rsync_available() -> bool:
 
 
 def get_disk_space(path: Path) -> Dict[str, int]:
-    """Get disk stats for path"""
+    """Get disk stats"""
     try:
         stat = shutil.disk_usage(path)
         return {
@@ -117,44 +116,87 @@ async def sync_folders():
     try:
         logger.info("Starting sync")
 
-        # Check rsync
+        # Basic checks
         if not check_rsync_available():
             raise HTTPException(status_code=500, detail="rsync not installed")
 
-        # Check source exists
         if not SOURCE_DIR.exists():
-            raise HTTPException(status_code=404, detail=f"Source directory not found: {SOURCE_DIR}")
+            raise HTTPException(status_code=404, detail=f"Source not found: {SOURCE_DIR}")
 
-        # Create destination if needed
+        # Check if source is empty
+        try:
+            if not any(SOURCE_DIR.iterdir()):
+                logger.warning("Source is empty")
+                return SyncResponse(
+                    status="success",
+                    message="Source is empty - nothing to sync",
+                    timestamp=datetime.now().isoformat(),
+                    source_path=str(SOURCE_DIR),
+                    destination_path=str(DESTINATION_DIR),
+                    rsync_output="",
+                    files_transferred=0,
+                    warnings=["Source directory is empty"]
+                )
+        except Exception as e:
+            logger.warning(f"Could not check source: {e}")
+
+        # Create destination
         DESTINATION_DIR.mkdir(parents=True, exist_ok=True)
 
-        # Build rsync command
-        rsync_command = [
-            "rsync",
-            "-avh",
-            "--progress",
-            "--stats",
-            "--delete",
-            f"{SOURCE_DIR}/",
-            f"{DESTINATION_DIR}/"
-        ]
+        # Test write permission
+        try:
+            test_file = DESTINATION_DIR / ".write_test"
+            test_file.touch()
+            test_file.unlink()
+        except PermissionError:
+            raise HTTPException(status_code=403, detail=f"Cannot write to destination: {DESTINATION_DIR}")
+        except Exception as e:
+            logger.error(f"Destination check failed: {e}")
 
-        logger.info(f"Running: {' '.join(rsync_command)}")
+        # Check disk space
+        disk = get_disk_space(DESTINATION_DIR)
+        if disk["free_gb"] < 0.5:
+            raise HTTPException(
+                status_code=507,
+                detail=f"Low disk space: only {disk['free_gb']}GB free"
+            )
 
         # Run rsync
-        result = subprocess.run(
-            rsync_command,
-            capture_output=True,
-            text=True,
-            check=False
-        )
+        cmd = [
+            "rsync", "-avh", "--progress", "--stats", "--delete",
+            f"{SOURCE_DIR}/", f"{DESTINATION_DIR}/"
+        ]
+
+        logger.info(f"Running: {' '.join(cmd)}")
+
+        result = subprocess.run(cmd, capture_output=True, text=True, check=False)
 
         logger.info(f"Rsync exit code: {result.returncode}")
 
-        # Handle rsync result
+        # Parse stderr
+        stderr_lower = result.stderr.lower()
+
+        # Handle rsync exit codes
         if result.returncode == 0:
             status = "success"
             message = "Sync completed"
+
+        elif result.returncode == 3:
+            raise HTTPException(status_code=403, detail="Permission denied")
+
+        elif result.returncode == 11:
+            if "no space left" in stderr_lower:
+                raise HTTPException(status_code=507, detail="Disk full")
+            raise HTTPException(status_code=507, detail="Disk I/O error")
+
+        elif result.returncode == 12:
+            raise HTTPException(status_code=500, detail="Rsync protocol error")
+
+        elif result.returncode == 20:
+            raise HTTPException(status_code=500, detail="Transfer interrupted")
+
+        elif result.returncode == 22:
+            raise HTTPException(status_code=500, detail="Out of memory")
 
         elif result.returncode == 23:
             status = "warning"
@@ -164,20 +206,22 @@ async def sync_folders():
 
         elif result.returncode == 24:
             status = "warning"
-            message = "Partial transfer - files vanished"
+            message = "Files vanished during sync"
             warnings.append("Some files were deleted during sync")
             logger.warning(f"Vanished files: {result.stderr}")
 
         else:
-            # Other errors
+            # Check stderr for hints
+            if "permission denied" in stderr_lower:
+                raise HTTPException(status_code=403, detail="Permission denied")
+            elif "connection" in stderr_lower:
+                raise HTTPException(status_code=503, detail="Connection error")
+
             error_msg = f"Rsync failed with code {result.returncode}"
             logger.error(f"{error_msg}: {result.stderr}")
-            raise HTTPException(
-                status_code=500,
-                detail=f"{error_msg}. Check logs for details."
-            )
+            raise HTTPException(status_code=500, detail=error_msg)
 
-        # Parse file count
+        # Parse output
         output = result.stdout + result.stderr
         files_transferred = 0
 
